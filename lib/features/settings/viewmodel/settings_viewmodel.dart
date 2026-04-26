@@ -38,11 +38,11 @@ class SettingsViewModel extends BaseViewModel {
     notifyListeners();
   }
 
-  Future<void> toggleMusic() async {
+  void toggleMusic() {
     _musicEnabled = !_musicEnabled;
     notifyListeners();
-    await _soundService.setMusicEnabled(_musicEnabled);
-    await _persist();
+    unawaited(_soundService.setMusicEnabled(_musicEnabled));
+    unawaited(_persist());
   }
 
   void toggleSound() {

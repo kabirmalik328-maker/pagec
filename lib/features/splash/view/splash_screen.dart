@@ -40,7 +40,7 @@ class _SplashScreenState extends State<SplashScreen>
 
     final settingsViewModel = context.read<SettingsViewModel>();
     await settingsViewModel.ensureLoaded();
-    
+
     if (!mounted) return;
 
     await Future<void>.delayed(

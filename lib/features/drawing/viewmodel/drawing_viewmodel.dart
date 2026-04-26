@@ -32,6 +32,7 @@ class DrawingViewModel extends BaseViewModel {
   int _undoCount = 0;
   int? _rewardCoins;
   int? _rewardStars;
+  bool _allOutlinesCompleted = false;
 
   LevelModel? get level => _level;
   DrawingColorModel? get selectedColor => _selectedColor;
@@ -42,6 +43,7 @@ class DrawingViewModel extends BaseViewModel {
   bool get canRedo => _redoStack.isNotEmpty;
   int? get rewardCoins => _rewardCoins;
   int? get rewardStars => _rewardStars;
+  bool get allOutlinesCompleted => _allOutlinesCompleted;
   bool get isCompleted {
     if (_level == null) return false;
     if (_level!.isCompleted) return true;
@@ -49,6 +51,16 @@ class DrawingViewModel extends BaseViewModel {
   }
   UnmodifiableMapView<String, Color> get filledRegions =>
       UnmodifiableMapView<String, Color>(_filledRegions);
+
+  String? get hintColorId {
+    if (_level == null) return null;
+    for (final region in _level!.regions) {
+      if (!_filledRegions.containsKey(region.id)) {
+        return _level!.getTargetColorIdForRegion(region.id);
+      }
+    }
+    return null;
+  }
 
   double get completionProgress {
     final total = _level?.regions.length ?? 0;
@@ -83,6 +95,7 @@ class DrawingViewModel extends BaseViewModel {
       _rewardCoins = null;
       _rewardStars = null;
       _undoCount = 0;
+      _allOutlinesCompleted = false;
       await _repository.saveLastPlayedLevel(levelId);
     } catch (_) {
       setError(AppStrings.loadError);
@@ -93,6 +106,11 @@ class DrawingViewModel extends BaseViewModel {
 
   void selectColor(DrawingColorModel color) {
     _selectedColor = color;
+    notifyListeners();
+  }
+
+  void setAllOutlinesCompleted(bool value) {
+    _allOutlinesCompleted = value;
     notifyListeners();
   }
 

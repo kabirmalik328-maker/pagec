@@ -1,4 +1,6 @@
+import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:provider/provider.dart';
 
@@ -20,6 +22,9 @@ class DrawingScreen extends StatefulWidget {
 
 class _DrawingScreenState extends State<DrawingScreen> {
   String? _handledCompletionLevelId;
+  final GlobalKey _canvasKey = GlobalKey();
+  ui.Image? _screenshotImage;
+  bool _showScreenshotPreview = false;
 
   @override
   void initState() {
@@ -127,21 +132,27 @@ class _DrawingScreenState extends State<DrawingScreen> {
                           child: Padding(
                             padding: const EdgeInsets.symmetric(horizontal: 40),
                             child: Center(
-                              child: CanvasWidget(
-                                level: level,
-                                guideAsset: null, // we use paths n
-                                filledRegions: viewModel.filledRegions,
-                                onFill: viewModel.fillRegionAt,
+                              child: RepaintBoundary(
+                                key: _canvasKey,
+                                child: CanvasWidget(
+                                  level: level,
+                                  guideAsset: null, // we use paths n
+                                  filledRegions: viewModel.filledRegions,
+                                  onFill: viewModel.fillRegionAt,
+                                  onOutlinesCompleted: () => viewModel.setAllOutlinesCompleted(true),
+                                ),
                               ),
                             ),
                           ),
                         ),
                         const SizedBox(height: 20),
-                        _ColorPaletteRow(
-                          palette: level.palette,
-                          selectedColorId: viewModel.selectedColor?.id,
-                          onSelect: viewModel.selectColor,
-                        ),
+                        if (viewModel.allOutlinesCompleted)
+                          _ColorPaletteRow(
+                            palette: level.palette,
+                            selectedColorId: viewModel.selectedColor?.id,
+                            hintColorId: viewModel.hintColorId,
+                            onSelect: viewModel.selectColor,
+                          ),
                         const SizedBox(height: 32),
                       ],
                     ),
@@ -273,6 +284,46 @@ class _DrawingScreenState extends State<DrawingScreen> {
                         ],
                       ),
                     ),
+
+                    // Screenshot Preview Overlay
+                    if (_showScreenshotPreview && _screenshotImage != null)
+                      Positioned(
+                        bottom: 40,
+                        left: 20,
+                        child: TweenAnimationBuilder<double>(
+                          tween: Tween(begin: 0.0, end: 1.0),
+                          duration: const Duration(milliseconds: 500),
+                          curve: Curves.elasticOut,
+                          builder: (context, value, child) {
+                            return Transform.scale(
+                              scale: value,
+                              child: Container(
+                                width: 120,
+                                height: 160,
+                                decoration: BoxDecoration(
+                                  color: Colors.white,
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(color: Colors.white, width: 4),
+                                  boxShadow: [
+                                    BoxShadow(
+                                      color: Colors.black.withValues(alpha: 0.3),
+                                      blurRadius: 15,
+                                      offset: const Offset(0, 5),
+                                    ),
+                                  ],
+                                ),
+                                child: ClipRRect(
+                                  borderRadius: BorderRadius.circular(8),
+                                  child: RawImage(
+                                    image: _screenshotImage,
+                                    fit: BoxFit.cover,
+                                  ),
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                      ),
                   ],
                 ),
               ),
@@ -284,7 +335,10 @@ class _DrawingScreenState extends State<DrawingScreen> {
   }
 
   Future<void> _handleLevelComplete(DrawingViewModel viewModel) async {
-    await Future.delayed(const Duration(milliseconds: 400));
+    // Capture screenshot before moving to next level
+    await _captureScreenshot();
+
+    await Future.delayed(const Duration(milliseconds: 2500));
     if (!mounted) return;
 
     final nextLevelId = viewModel.nextLevelId;
@@ -297,6 +351,27 @@ class _DrawingScreenState extends State<DrawingScreen> {
     } else {
       // If there's no next level, go back to the home/levels screen
       Navigator.pop(context);
+    }
+  }
+
+  Future<void> _captureScreenshot() async {
+    try {
+      final boundary = _canvasKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
+      if (boundary == null) return;
+      
+      final image = await boundary.toImage(pixelRatio: 3.0);
+      setState(() {
+        _screenshotImage = image;
+        _showScreenshotPreview = true;
+      });
+      
+      // Hide preview after some time
+      Future.delayed(const Duration(seconds: 4), () {
+        if (mounted) setState(() => _screenshotImage = null); // clear memory
+        if (mounted) setState(() => _showScreenshotPreview = false);
+      });
+    } catch (e) {
+      debugPrint('Error capturing screenshot: $e');
     }
   }
 }
@@ -470,11 +545,13 @@ class _ColorPaletteRow extends StatelessWidget {
   const _ColorPaletteRow({
     required this.palette,
     required this.selectedColorId,
+    this.hintColorId,
     required this.onSelect,
   });
 
   final List<DrawingColorModel> palette;
   final String? selectedColorId;
+  final String? hintColorId;
   final Function(DrawingColorModel) onSelect;
 
   @override
@@ -483,28 +560,104 @@ class _ColorPaletteRow extends StatelessWidget {
       mainAxisAlignment: MainAxisAlignment.center,
       children: palette.map((colorOption) {
         final isSelected = selectedColorId == colorOption.id;
+        final isHinted = hintColorId == colorOption.id;
+        
         return Padding(
           padding: const EdgeInsets.symmetric(horizontal: 8.0),
           child: GestureDetector(
             onTap: () => onSelect(colorOption),
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 200),
-              width: isSelected ? 86 : 76,
-              height: isSelected ? 86 : 76,
-              decoration: BoxDecoration(
-                color: colorOption.color,
-                borderRadius: BorderRadius.circular(18),
-                border: Border.all(
-                  color: isSelected
-                      ? const Color(0xFF111111)
-                      : Colors.white.withValues(alpha: 0.6),
-                  width: isSelected ? 4.0 : 2.5,
-                ),
-              ),
+            child: _PaletteItem(
+              color: colorOption.color,
+              isSelected: isSelected,
+              isHinted: isHinted,
             ),
           ),
         );
       }).toList(),
+    );
+  }
+}
+
+class _PaletteItem extends StatefulWidget {
+  const _PaletteItem({
+    required this.color,
+    required this.isSelected,
+    required this.isHinted,
+  });
+
+  final Color color;
+  final bool isSelected;
+  final bool isHinted;
+
+  @override
+  State<_PaletteItem> createState() => _PaletteItemState();
+}
+
+class _PaletteItemState extends State<_PaletteItem> with SingleTickerProviderStateMixin {
+  late AnimationController _controller;
+  late Animation<double> _scaleAnimation;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1000),
+    );
+    _scaleAnimation = TweenSequence<double>([
+      TweenSequenceItem(tween: Tween(begin: 1.0, end: 1.1), weight: 50),
+      TweenSequenceItem(tween: Tween(begin: 1.1, end: 1.0), weight: 50),
+    ]).animate(CurvedAnimation(parent: _controller, curve: Curves.easeInOut));
+
+    if (widget.isHinted) _controller.repeat();
+  }
+
+  @override
+  void didUpdateWidget(covariant _PaletteItem oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.isHinted && !oldWidget.isHinted) {
+      _controller.repeat();
+    } else if (!widget.isHinted && oldWidget.isHinted) {
+      _controller.stop();
+      _controller.reset();
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _scaleAnimation,
+      builder: (context, child) {
+        return Transform.scale(
+          scale: widget.isHinted ? _scaleAnimation.value : 1.0,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 200),
+            width: widget.isSelected ? 86 : 76,
+            height: widget.isSelected ? 86 : 76,
+            decoration: BoxDecoration(
+              color: widget.color,
+              borderRadius: BorderRadius.circular(18),
+              border: Border.all(
+                color: widget.isSelected
+                    ? const Color(0xFF111111)
+                    : widget.isHinted 
+                        ? Colors.orangeAccent
+                        : Colors.white.withValues(alpha: 0.6),
+                width: widget.isSelected ? 4.0 : 2.5,
+              ),
+              boxShadow: widget.isHinted 
+                ? [BoxShadow(color: Colors.orangeAccent.withValues(alpha: 0.5), blurRadius: 10, spreadRadius: 2)]
+                : null,
+            ),
+          ),
+        );
+      },
     );
   }
 }

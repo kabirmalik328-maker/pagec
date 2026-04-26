@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 
+import 'package:asmr_coloring_app/features/sound/services/sound_service.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
@@ -19,12 +20,14 @@ class CanvasWidget extends StatefulWidget {
     this.guideAsset,
     required this.filledRegions,
     required this.onFill,
+    this.onOutlinesCompleted,
   });
 
   final LevelModel level;
   final String? guideAsset;
   final Map<String, Color> filledRegions;
   final void Function(String regionId) onFill;
+  final VoidCallback? onOutlinesCompleted;
 
   @override
   State<CanvasWidget> createState() => _CanvasWidgetState();
@@ -52,6 +55,8 @@ class _CanvasWidgetState extends State<CanvasWidget>
   final Map<String, Set<String>> _visitedCells = {};
   // Pre-sampled outline points cache — computed once per region per level
   final Map<String, List<Offset>> _outlinePointsCache = {};
+  // Track the actual path the user is drawing during the outline phase
+  final Map<String, Path> _tracedOutlinePaths = {};
 
   // Grid cell size for tracing deduplication (logical pixels)
   static const double _cellSize = 14.0;
@@ -122,7 +127,7 @@ class _CanvasWidgetState extends State<CanvasWidget>
     );
     _appreciationOffset = Tween<Offset>(
       begin: const Offset(0.0, 1.5), // Start below the bottom edge
-      end: const Offset(0.0, 0.0),  // Stop exactly at the bottom edge
+      end: const Offset(0.0, 0.0), // Stop exactly at the bottom edge
     ).animate(CurvedAnimation(
       parent: _appreciationController,
       curve: Curves.easeOutBack,
@@ -147,6 +152,7 @@ class _CanvasWidgetState extends State<CanvasWidget>
       _fillProgress.clear();
       _visitedCells.clear();
       _scribblePaths.clear();
+      _tracedOutlinePaths.clear();
     }
 
     if (oldWidget.filledRegions != widget.filledRegions) {
@@ -175,8 +181,8 @@ class _CanvasWidgetState extends State<CanvasWidget>
   // ── Coordinate helper ─────────────────────────────────────
   Offset _toLocal(Offset raw, Size canvasSize, BoxConstraints c) {
     final dim = math.min(c.maxWidth, c.maxHeight);
-    return Offset(raw.dx - (c.maxWidth - dim) / 2,
-        raw.dy - (c.maxHeight - dim) / 2);
+    return Offset(
+        raw.dx - (c.maxWidth - dim) / 2, raw.dy - (c.maxHeight - dim) / 2);
   }
 
   String _cellKey(Offset p) {
@@ -210,7 +216,8 @@ class _CanvasWidgetState extends State<CanvasWidget>
   }
 
   // ── Main tracing logic ────────────────────────────────────
-  void _handleTrace(Offset local, Size canvasSize, Color selectedColor, String? selectedColorId) {
+  void _handleTrace(Offset local, Size canvasSize, Color selectedColor,
+      String? selectedColorId) {
     bool changed = false;
 
     for (final region in widget.level.regions) {
@@ -230,17 +237,30 @@ class _CanvasWidgetState extends State<CanvasWidget>
         // ── Step 1: Trace the outline ─────────────────────
         // BUG FIX: Pass region.id so cached points are used.
         if (_isNearOutline(region.id, path, local)) {
+          // Track the traced outline path
+          if (!_tracedOutlinePaths.containsKey(region.id)) {
+            _tracedOutlinePaths[region.id] = Path()..moveTo(local.dx, local.dy);
+          } else {
+            _tracedOutlinePaths[region.id]!.lineTo(local.dx, local.dy);
+          }
+
           if (_visitedCells[region.id]!.add(cell)) {
             final visited = _visitedCells[region.id]!.length;
             final needed = _getOutlineCellsNeeded(path);
-            _outlineProgress[region.id] =
-                (visited / needed).clamp(0.0, 1.0);
+            _outlineProgress[region.id] = (visited / needed).clamp(0.0, 1.0);
 
             if (visited >= needed) {
               _outlineUnlocked.add(region.id);
               // Reset cells for fill phase
               _visitedCells[region.id]!.clear();
-              HapticFeedback.selectionClick();
+              _tracedOutlinePaths.remove(region.id); // clear when done tracing
+              context.read<SoundService>().playBrushFeedback();
+
+              // Check if all outlines are completed
+              if (_outlineUnlocked.length == widget.level.regions.length) {
+                _triggerAppreciation(Colors.black);
+                widget.onOutlinesCompleted?.call();
+              }
             }
             changed = true;
           }
@@ -258,8 +278,7 @@ class _CanvasWidgetState extends State<CanvasWidget>
           if (_visitedCells[region.id]!.add(cell)) {
             final visited = _visitedCells[region.id]!.length;
             final needed = _getFillCellsNeeded(path);
-            _fillProgress[region.id] =
-                (visited / needed).clamp(0.0, 1.0);
+            _fillProgress[region.id] = (visited / needed).clamp(0.0, 1.0);
 
             if (visited >= needed) {
               // Complete — trigger actual fill
@@ -291,7 +310,7 @@ class _CanvasWidgetState extends State<CanvasWidget>
       _appreciationText = msg;
     });
     _appreciationController.forward(from: 0.0);
-    HapticFeedback.mediumImpact();
+    context.read<SoundService>().playCompletionFeedback();
     Future.delayed(const Duration(milliseconds: 1600), () {
       if (!mounted) return;
       _appreciationController.reverse().then((_) {
@@ -301,30 +320,39 @@ class _CanvasWidgetState extends State<CanvasWidget>
   }
 
   // ── Gesture handlers ──────────────────────────────────────
-  void _onPanStart(
-      Offset local, Size canvasSize, Color selectedColor, String? selectedColorId) {
-    _dragPosition = local;
+  void _onPanStart(Offset local, Size canvasSize, Color selectedColor,
+      String? selectedColorId) {
+    final clampedLocal = Offset(
+      local.dx.clamp(0.0, canvasSize.width),
+      local.dy.clamp(0.0, canvasSize.height),
+    );
+    _dragPosition = clampedLocal;
     _hasInteracted = true;
     _tapScaleController.forward().then((_) => _tapScaleController.reverse());
-    
+
     // When a new pan starts, we want to reset the scribble path's starting point
     // so it doesn't draw a straight line from the last lift point.
     for (var region in widget.level.regions) {
-      if (_outlineUnlocked.contains(region.id) && !widget.filledRegions.containsKey(region.id)) {
-        if (_scribblePaths.containsKey(region.id)) {
-           _scribblePaths[region.id]!.moveTo(local.dx, local.dy);
-        }
+      if (_scribblePaths.containsKey(region.id)) {
+        _scribblePaths[region.id]!.moveTo(clampedLocal.dx, clampedLocal.dy);
+      }
+      if (_tracedOutlinePaths.containsKey(region.id)) {
+        _tracedOutlinePaths[region.id]!.moveTo(clampedLocal.dx, clampedLocal.dy);
       }
     }
-    
-    _handleTrace(local, canvasSize, selectedColor, selectedColorId);
+
+    _handleTrace(clampedLocal, canvasSize, selectedColor, selectedColorId);
     setState(() {});
   }
 
-  void _onPanUpdate(
-      Offset local, Size canvasSize, Color selectedColor, String? selectedColorId) {
-    _dragPosition = local;
-    _handleTrace(local, canvasSize, selectedColor, selectedColorId);
+  void _onPanUpdate(Offset local, Size canvasSize, Color selectedColor,
+      String? selectedColorId) {
+    final clampedLocal = Offset(
+      local.dx.clamp(0.0, canvasSize.width),
+      local.dy.clamp(0.0, canvasSize.height),
+    );
+    _dragPosition = clampedLocal;
+    _handleTrace(clampedLocal, canvasSize, selectedColor, selectedColorId);
     setState(() {});
   }
 
@@ -410,6 +438,7 @@ class _CanvasWidgetState extends State<CanvasWidget>
                               outlineProgress: _outlineProgress,
                               fillProgress: _fillProgress,
                               scribblePaths: _scribblePaths,
+                              tracedOutlinePaths: _tracedOutlinePaths,
                             ),
                             size: canvasSize,
                           );
@@ -547,8 +576,8 @@ class _NibPainter extends CustomPainter {
     final path = Path()
       ..moveTo(size.width / 2, size.height)
       ..cubicTo(0, size.height * 0.6, 0, 0, size.width / 2, 0)
-      ..cubicTo(size.width, 0, size.width, size.height * 0.6,
-          size.width / 2, size.height)
+      ..cubicTo(size.width, 0, size.width, size.height * 0.6, size.width / 2,
+          size.height)
       ..close();
 
     canvas.drawPath(path, paint);
@@ -583,6 +612,7 @@ class AdvancedCanvasPainter extends CustomPainter {
     required this.outlineProgress,
     required this.fillProgress,
     required this.scribblePaths,
+    required this.tracedOutlinePaths,
   });
 
   final LevelModel level;
@@ -594,6 +624,7 @@ class AdvancedCanvasPainter extends CustomPainter {
   final Map<String, double> outlineProgress;
   final Map<String, double> fillProgress;
   final Map<String, Path> scribblePaths;
+  final Map<String, Path> tracedOutlinePaths;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -655,7 +686,7 @@ class AdvancedCanvasPainter extends CustomPainter {
           canvas.save();
           // Clip the drawing to the exact bounds of the region
           canvas.clipPath(path);
-          
+
           canvas.drawPath(
             scribblePath,
             Paint()
@@ -691,12 +722,23 @@ class AdvancedCanvasPainter extends CustomPainter {
             ..strokeCap = StrokeCap.round
             ..strokeJoin = StrokeJoin.round
             ..color = level.getTargetColorForRegion(region.id)
-            ..maskFilter =
-                const MaskFilter.blur(BlurStyle.normal, 2),
+            ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 2),
         );
       } else if (progress > 0) {
-        // Partially traced — show progress via colored dash
-        _drawPartialOutline(canvas, path, progress, size, level.getTargetColorForRegion(region.id));
+        // Partially traced — show the ACTUAL path traced by the user in BLACK
+        final tracePath = tracedOutlinePaths[region.id];
+        if (tracePath != null) {
+          canvas.drawPath(
+            tracePath,
+            Paint()
+              ..style = PaintingStyle.stroke
+              ..strokeWidth = size.shortestSide * 0.018
+              ..strokeCap = StrokeCap.round
+              ..strokeJoin = StrokeJoin.round
+              ..color = Colors.black
+              ..isAntiAlias = true,
+          );
+        }
         _drawDashedPath(canvas, path, guideOutline);
       } else {
         // Not yet touched — dashed grey
